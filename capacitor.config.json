@@ -1,0 +1,12 @@
+{
+  "appId": "ru.panelka.game",
+  "appName": "\u041f\u0410\u041d\u0415\u041b\u042c\u041a\u0410",
+  "webDir": "www",
+  "backgroundColor": "#05080b",
+  "android": {
+    "allowMixedContent": true
+  },
+  "server": {
+    "cleartext": true
+  }
+}

@@ -1,0 +1,191 @@
+name: Build PC
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Подготовка Electron-приложения
+        run: |
+          mkdir pc
+          cp -r www pc/www
+          cat > pc/server.js <<'EOF_SERVER'
+          'use strict';
+          const http = require('http'), https = require('https'), fs = require('fs'), path = require('path'), os = require('os'), crypto = require('crypto');
+          const MIME = {'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.jpg':'image/jpeg','.jpeg':'image/jpeg','.png':'image/png','.gif':'image/gif','.svg':'image/svg+xml','.webp':'image/webp','.mp3':'audio/mpeg','.ogg':'audio/ogg','.wav':'audio/wav','.json':'application/json','.ico':'image/x-icon','.txt':'text/plain; charset=utf-8'};
+          const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+          const isLoop = a => a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
+
+          function lanIps() {
+            const out = [], ifs = os.networkInterfaces();
+            for (const k of Object.keys(ifs)) for (const i of ifs[k] || []) if (i.family === 'IPv4' && !i.internal) out.push(i.address);
+            return out;
+          }
+          function wsFrame(str, op) {
+            const b = Buffer.from(str || '', 'utf8'), n = b.length;
+            let h;
+            if (n < 126) h = Buffer.from([0x80 | (op || 1), n]);
+            else if (n < 65536) { h = Buffer.alloc(4); h[0] = 0x80 | (op || 1); h[1] = 126; h.writeUInt16BE(n, 2); }
+            else { h = Buffer.alloc(10); h[0] = 0x80 | (op || 1); h[1] = 127; h.writeBigUInt64BE(BigInt(n), 2); }
+            return Buffer.concat([h, b]);
+          }
+          /* разбор кадров WebSocket от клиента (всегда с маской) */
+          function makeParser(onText, onClose, onPing) {
+            let buf = Buffer.alloc(0), frag = [], fragLen = 0;
+            return chunk => {
+              buf = Buffer.concat([buf, chunk]);
+              for (;;) {
+                if (buf.length < 2) return;
+                const fin = (buf[0] & 0x80) !== 0, op = buf[0] & 0x0f, masked = (buf[1] & 0x80) !== 0;
+                let len = buf[1] & 0x7f, off = 2;
+                if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+                else if (len === 127) { if (buf.length < 10) return; const big = buf.readBigUInt64BE(2); if (big > 4000000n) { onClose(); return; } len = Number(big); off = 10; }
+                if (len > 2000000) { onClose(); return; }
+                const need = off + (masked ? 4 : 0) + len;
+                if (buf.length < need) return;
+                let payload = buf.slice(off + (masked ? 4 : 0), need);
+                if (masked) { const m = buf.slice(off, off + 4); payload = Buffer.from(payload); for (let i = 0; i < payload.length; i++) payload[i] ^= m[i & 3]; }
+                buf = buf.slice(need);
+                if (op === 8) { onClose(); return; }
+                if (op === 9) { onPing(payload); continue; }
+                if (op === 10) continue;
+                if (op === 1 || op === 0) {
+                  frag.push(payload); fragLen += payload.length;
+                  if (fragLen > 2000000) { onClose(); return; }
+                  if (fin) { const s = Buffer.concat(frag).toString('utf8'); frag = []; fragLen = 0; onText(s); }
+                }
+              }
+            };
+          }
+
+          function start(root, wantPort) {
+            const info = { panelka: 1, port: wantPort, ips: lanIps(), pub: '' };
+            let host = null, guest = null;
+            const send = (c, s) => { try { if (c && !c.destroyed) c.write(wsFrame(s)); } catch (e) {} };
+            const kill = c => { try { if (c && !c.destroyed) { c.write(wsFrame('', 8)); c.end(); setTimeout(() => { try { c.destroy(); } catch (e) {} }, 300); } } catch (e) {} };
+
+            const server = http.createServer((req, res) => {
+              let u;
+              try { u = new URL(req.url, 'http://x'); } catch (e) { res.writeHead(400); res.end(); return; }
+              if (u.pathname === '/panelka-info') {
+                res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+                res.end(JSON.stringify({ panelka: 1, local: isLoop(req.socket.remoteAddress), port: info.port, ips: info.ips, pub: info.pub }));
+                return;
+              }
+              let p;
+              try { p = decodeURIComponent(u.pathname); } catch (e) { res.writeHead(400); res.end(); return; }
+              if (p === '/' || p === '') p = '/index.html';
+              const f = path.join(root, path.normalize(p));
+              if (!f.startsWith(path.normalize(root + path.sep)) && f !== path.normalize(root)) { res.writeHead(403); res.end(); return; }
+              fs.readFile(f, (err, data) => {
+                if (err) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('404'); return; }
+                res.writeHead(200, { 'Content-Type': MIME[path.extname(f).toLowerCase()] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
+                res.end(data);
+              });
+            });
+
+            server.on('upgrade', (req, socket) => {
+              let u;
+              try { u = new URL(req.url, 'http://x'); } catch (e) { socket.destroy(); return; }
+              const key = req.headers['sec-websocket-key'];
+              if (u.pathname !== '/ws' || !key) { socket.destroy(); return; }
+              const role = u.searchParams.get('role') === 'host' ? 'host' : 'guest';
+              if (role === 'host' && !isLoop(socket.remoteAddress)) { socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return; }
+              const accept = crypto.createHash('sha1').update(key + GUID).digest('base64');
+              socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
+              socket.setNoDelay(true); socket.setKeepAlive(true, 10000);
+
+              let dead = false;
+              const onGone = () => {
+                if (dead) return; dead = true;
+                if (socket === host) { host = null; const g = guest; guest = null; if (g) { send(g, '\x01gone'); kill(g); } }
+                else if (socket === guest) { guest = null; if (host) send(host, '\x01gone'); }
+              };
+              const parse = makeParser(
+                s => { if (socket === host) { if (guest) send(guest, s); } else if (socket === guest) { if (host) send(host, s); } },
+                () => { onGone(); kill(socket); },
+                pl => { try { socket.write(wsFrame(pl.toString('utf8'), 10)); } catch (e) {} }
+              );
+              socket.on('data', parse);
+              socket.on('close', onGone);
+              socket.on('error', () => { onGone(); try { socket.destroy(); } catch (e) {} });
+
+              if (role === 'host') {
+                if (host) { const old = host; host = null; const g = guest; guest = null; kill(old); if (g) { send(g, '\x01gone'); kill(g); } }
+                host = socket; send(socket, '\x01ready');
+              } else {
+                if (!host) { send(socket, '\x01nohost'); kill(socket); return; }
+                if (guest) { send(socket, '\x01full'); kill(socket); return; }
+                guest = socket; send(socket, '\x01ok'); send(host, '\x01peer');
+              }
+            });
+
+            return new Promise((resolve, reject) => {
+              let port = wantPort, tries = 0;
+              const tryListen = () => {
+                server.once('error', e => { if (e.code === 'EADDRINUSE' && tries++ < 20) { port++; tryListen(); } else reject(e); });
+                server.listen(port, '0.0.0.0', () => {
+                  info.port = port;
+                  try {
+                    const rq = https.get('https://api.ipify.org', { timeout: 4000 }, r => { let d = ''; r.on('data', c => d += c); r.on('end', () => { if (/^[0-9.]{7,15}$/.test(d.trim())) info.pub = d.trim(); }); });
+                    rq.on('timeout', () => rq.destroy()); rq.on('error', () => {});
+                  } catch (e) {}
+                  resolve({ server, port, info });
+                });
+              };
+              tryListen();
+            });
+          }
+          module.exports = { start };
+          if (require.main === module) {
+            start(path.resolve(process.argv[2] || 'www'), 7777).then(r => console.log('PANELKA сервер: http://localhost:' + r.port + '  (' + r.info.ips.join(', ') + ')'));
+          }
+          EOF_SERVER
+          cat > pc/main.js <<'EOF_MAIN'
+          const { app, BrowserWindow, Menu, dialog } = require('electron');
+          const path = require('path');
+          const { start } = require('./server');
+          app.whenReady().then(async () => {
+            let srv;
+            try { srv = await start(path.join(__dirname, 'www'), 7777); }
+            catch (e) { dialog.showErrorBox('ПАНЕЛЬКА', 'Не удалось запустить игру: ' + e.message); app.quit(); return; }
+            Menu.setApplicationMenu(null);
+            const win = new BrowserWindow({ width: 1280, height: 720, backgroundColor: '#05080b', autoHideMenuBar: true, webPreferences: { autoplayPolicy: 'no-user-gesture-required' } });
+            win.webContents.on('before-input-event', (ev, i) => { if (i.type === 'keyDown' && i.key === 'F11') win.setFullScreen(!win.isFullScreen()); });
+            win.loadURL('http://127.0.0.1:' + srv.port + '/');
+          });
+          app.on('window-all-closed', () => app.quit());
+          EOF_MAIN
+          cat > pc/package.json <<'EOF_PKG'
+          {
+            "name": "panelka-pc",
+            "version": "1.0.0",
+            "description": "PANELKA",
+            "author": "panelka",
+            "main": "main.js",
+            "build": {
+              "appId": "ru.panelka.pc",
+              "productName": "PANELKA",
+              "files": ["main.js", "server.js", "www/**/*"],
+              "directories": { "output": "dist" },
+              "win": { "target": "portable", "artifactName": "PANELKA-PC.exe" }
+            }
+          }
+          EOF_PKG
+      - name: Сборка exe
+        working-directory: pc
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          npm install --save-dev electron electron-builder
+          npx electron-builder --win portable
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panelka-pc
+          path: pc/dist/PANELKA-PC.exe
